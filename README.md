@@ -11,9 +11,12 @@ same KKT matrix; difference is the right-hand side.</em></sub></p>
 barrierQP is a ~260-line JAX solver built around that, and around one other idea: the
 corrector is a second right-hand side, not a second factorization. Each barrier
 iteration LU-factors one reduced KKT matrix and asks it two questions — where the
-affine step would go, and how badly that step's own linear model missed. An
-$N$-iteration solve does exactly $N$ factorizations and $2N$ Newton solves. The
+affine step would go, and how badly that step's own linear model missed. An $N$-iteration solve does exactly $N$ factorizations and $2N$ Newton solves. The
 factorization is the expensive half; the second question is nearly free.
+
+For the full derivation, interactive primal/hyperbola explorer, numerical safeguards, and
+optimal-control Riccati structure, see the companion post
+[*Mehrotra’s Predictor–Corrector Interior-Point Method*](https://denglinc.github.io/blog/mehrotra-predictor-corrector-interior-point-method/).
 
 ## quick start
 
@@ -42,7 +45,11 @@ solve.
 ```python
 import barrierqp
 
-solver = barrierqp.Solver(P, q, A, b, G, h)   # arrays; A / G may have zero rows
+solver = barrierqp.Solver(
+    P, q, A, b, G, h,
+    common_step=False,   # True enforces alpha_p == alpha_d so (alpha_p - alpha_d) P dx vanishes
+    init="ones",         # "ones" ((0, 0, 1, 1)) or "mehrotra" (CVXOPT least-squares KKT shift)
+)
 result = solver.solve()
 
 result.status        # "solved" | "max_iter" | "numerical_error" | "invalid_problem"
@@ -81,8 +88,14 @@ production `step` exactly — measured difference `0.0e+00` in $x, y, z, s$ over
 iterations — so the comparison is against the shipped iteration, not a variant of it.
 
 A small complementarity gap is not convergence, which is why convergence is reported
-through the stop test and never through $\lVert x - x^\star\rVert$ alone. The predictor
-finds the miss; the corrector repairs it without refactorizing the geometry.
+through the stop test and never through $\lVert x - x^\star\rVert$ alone. Notice also why
+the orange `centered Newton` curve in the middle panel dips six decades below $\varepsilon_d$
+at $k=5$ and rebounds at $k=8$: by default `step` takes separate primal and dual step
+lengths $(\alpha_p,\alpha_d)$, which adds $(\alpha_p-\alpha_d)P\Delta x$ to
+$r_{\mathrm{dual}}^+$ whenever one cone clips before the other (`common_step=True` enforces
+$\alpha_p=\alpha_d$ so $r_{\mathrm{dual}}^+=(1-\alpha)r_{\mathrm{dual}}$ contracts
+monotonically). The predictor finds the miss; the corrector repairs it without
+refactorizing the geometry.
 
 ## limitation
 
