@@ -1,33 +1,39 @@
 # barrierQP
 
-![Three Newton right-hand sides against one KKT factorization.](assets/predictor_corrector.png)
+![Four Newton runs against one KKT factorization per step.](assets/predictor_corrector.png)
 
-<p align="center"><sub><em>Three runs on the same quadratic program, from the same start, under the same stop
-test. The affine predictor reaches the optimum to 5.6 × 10<sup>−17</sup> and drives the
-complementarity gap to 1.4 × 10<sup>−42</sup> times its tolerance — and never converges,
-through all 30 factorizations. The other two need 9 and 7. All three linearize the
-same KKT matrix; difference is the right-hand side.</em></sub></p>
+<p align="center"><sub><em>Four runs on the same regular-octagon QP, from the same centered start, under the
+same production stop test. Pure affine Newton reaches the vertex to 5.6 × 10<sup>−17</sup>
+and drives the complementarity gap to 1.4 × 10<sup>−42</sup> times its tolerance — yet
+never converges across 30 factorizations. Adaptive centering solves it in 9–10
+(separate vs. common primal–dual step α); adding Mehrotra's measured second-order
+correction solves it in 7, reusing the factorization each predictor step already paid for.</em></sub></p>
 
-barrierQP is a ~260-line JAX solver built around that, and around one other idea: the
-corrector is a second right-hand side, not a second factorization. Each barrier
-iteration LU-factors one reduced KKT matrix and asks it two questions — where the
-affine step would go, and how badly that step's own linear model missed. An $N$-iteration solve does exactly $N$ factorizations and $2N$ Newton solves. The
-factorization is the expensive half; the second question is nearly free.
+`barrierQP` is a compact float64 JAX primal–dual interior-point solver built around one
+rule: **the corrector is a second right-hand side, not a second factorization**. Each
+barrier iteration LU-factors one reduced KKT matrix and asks it two questions — where
+the uncentered affine step would go, and how badly that step's linear model missed the
+bilinear product $\Delta s \odot \Delta z$. An $N$-iteration solve performs $N$
+factorizations and $2N$ triangular solves.
 
-For the full derivation, interactive primal/hyperbola explorer, numerical safeguards, and
-optimal-control Riccati structure, see the companion post
+For the full four-act derivation — equality-QP reduction ladder, predictor–corrector
+geometry, barrier ill-conditioning safeguards, and zero-fill LQR Riccati recursion — see
+the companion essay
 [*Mehrotra’s Predictor–Corrector Interior-Point Method*](https://denglinc.github.io/blog/mehrotra-predictor-corrector-interior-point-method/).
 
 ## quick start
 
-[`Predictor-Corrector.ipynb`](Predictor-Corrector.ipynb) is committed with its output:
-per-iteration ledgers, assertions, the figure above. It solves a 2-D pentagon with the
-public `Solver` and reports the counters, then runs the octagon experiment above.
+[`Predictor-Corrector.ipynb`](Predictor-Corrector.ipynb) is committed with its executed
+ledgers, assertions, and both figures on this page. It solves a 2-D pentagon with the
+public `Solver`, dissects the four-way octagon ablation above, and measures barrier
+stiffness splitting, shifted-QP cold starts, and optimal-control flop scaling.
 
-To run it yourself you need Python 3.12 and [uv](https://docs.astral.sh/uv/):
+To run the notebook or local solver benchmark with Python $\ge 3.12$ and
+[uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv run --group demo jupyter lab Predictor-Corrector.ipynb
+uv run --group bench python bench.py
 ```
 
 CPU float64 is canonical; `uv sync --extra cuda` adds the optional CUDA backend.
@@ -35,11 +41,12 @@ CPU float64 is canonical; `uv sync --extra cuda` adds the optional CUDA backend.
 ## the solver
 
 ```math
-\min_x \ \tfrac{1}{2}x^\top P x + q^\top x \quad\text{s.t.}\quad A x = b,\ \ G x \leq h,
+\min_{x \in \mathbb{R}^n} \ \tfrac{1}{2}x^\top P x + q^\top x
+\quad\text{s.t.}\quad A x = b,\ \ G x \le h,
 ```
 
 with $P \succ 0$ and dense. Equality and inequality blocks may have zero rows; with no
-inequalities there is no barrier to iterate, and the answer is a single direct KKT
+inequalities there is no barrier to iterate, and `Solver` returns in one direct KKT
 solve.
 
 ```python
@@ -57,82 +64,65 @@ result.x, result.y, result.z, result.s
 result.iterations, result.factorizations, result.newton_solves
 ```
 
-`step` is one Mehrotra iteration: `form_kkt` builds the reduced matrix — the barrier
-enters only as the diagonal weight in $P + G^\top \mathrm{diag}(z/s) G$, bordered by
-the equality rows $A$ — `lu_factor` factors it once, and `solve_direction` is called
-twice against that one factor, with the centering $\sigma = (\mu_\mathrm{aff}/\mu)^3$
-measured by the affine step in between. The whole iteration runs inside one compiled
-`jax.lax.while_loop`. All of it is in
+`step` is one Mehrotra iteration inside a compiled `jax.lax.while_loop`: `form_kkt`
+assembles the condensed saddle-point matrix $P + G^\top \mathrm{diag}(z/s) G$ bordered
+by $A$, `lu_factor` factors it once, and `solve_direction` runs twice against that
+single factor with $\sigma = (\mu_{\mathrm{aff}}/\mu)^3$ and
+$-\Delta s_{\mathrm{aff}} \odot \Delta z_{\mathrm{aff}}$ in between. All of it lives in
 [`src/barrierqp/solver.py`](src/barrierqp/solver.py).
 
-## predictor–corrector
+## predictor–corrector and step coupling
 
-Complementarity is the only nonlinear equation in the KKT system, and a Newton step
-linearizes it — dropping the second-order term $\Delta s \odot \Delta z$. The affine
-predictor takes that step and, in doing so, measures exactly how much the linear model
-missed by. Mehrotra's corrector adds that measured miss back, together with adaptive
-centering, as a second right-hand side for the factorization the predictor has already
-paid for. Same Jacobian, new question.
+Complementarity $s \odot z = 0$ is the only nonlinear equation in the KKT system.
+Linearizing $(s + \Delta s) \odot (z + \Delta z)$ drops $\Delta s \odot \Delta z$.
+Pure affine Newton ($\sigma = 0$, no correction) slams individual $(s_i, z_i)$ pairs
+onto the boundary prematurely: centrality degrades to $2.621$ out of $\sqrt{7} \approx 2.646$
+and dual stationarity stalls at $44\,\varepsilon_d$ through all 30 factorizations.
 
-The QP above is a regular octagon with unit-norm rows and a sharp-vertex optimum,
-solved three times from one centered start under one production stop test, every
-residual divided by the tolerance the solver computes at that same iterate. The affine
-predictor alone reaches $x^\star$ to $5.6\times10^{-17}$ and drives the complementarity
-gap to $1.4\times10^{-42}$ times its tolerance — the best of the three on both counts —
-and still never converges: collapsing $s \odot z$ term by term destroys centrality,
-which stalls at 2.621 of a possible 2.646, and the dual residual sits at 44 times its
-own tolerance through all 30 factorizations. Adaptive centering fixes that in 9;
-adding the measured correction needs 7, at one factorization and two right-hand sides
-each. The notebook checks that its predictor–corrector branch reproduces the
-production `step` exactly — measured difference `0.0e+00` in $x, y, z, s$ over ten
-iterations — so the comparison is against the shipped iteration, not a variant of it.
+Notice also why the orange `centered (separate α)` curve in the middle panel dips six
+decades below $\varepsilon_d$ at $k = 5$ and rebounds above $\varepsilon_d$ at $k = 8$:
+taking distinct primal and dual step lengths $(\alpha_p, \alpha_d)$ injects
+$(\alpha_p - \alpha_d) P \Delta x$ back into $r_{\mathrm{dual}}^+$ whenever one cone
+clips before the other. Passing `common_step=True` enforces $\alpha_p = \alpha_d = \alpha$,
+restoring exact linear stationarity contraction
+$r_{\mathrm{dual}}^+ = (1 - \alpha) r_{\mathrm{dual}}$ (dashed green curve). The
+notebook verifies that its `predictor–corrector` ablation reproduces production `step`
+to `0.0e+00` across ten float64 iterations.
 
-A small complementarity gap is not convergence, which is why convergence is reported
-through the stop test and never through $\lVert x - x^\star\rVert$ alone. Notice also why
-the orange `centered Newton` curve in the middle panel dips six decades below $\varepsilon_d$
-at $k=5$ and rebounds at $k=8$: by default `step` takes separate primal and dual step
-lengths $(\alpha_p,\alpha_d)$, which adds $(\alpha_p-\alpha_d)P\Delta x$ to
-$r_{\mathrm{dual}}^+$ whenever one cone clips before the other (`common_step=True` enforces
-$\alpha_p=\alpha_d$ so $r_{\mathrm{dual}}^+=(1-\alpha)r_{\mathrm{dual}}$ contracts
-monotonically). The predictor finds the miss; the corrector repairs it without
-refactorizing the geometry.
+## conditioning, cold starts, and optimal-control structure
 
-## limitation
+![Active/inactive barrier stiffness split, shifted-QP cold starts, and dense vs. Riccati OCP scaling.](assets/kkt_structure.png)
 
-- not an interior-point method you should ship: no Phase I, no infeasibility or
-  unboundedness certificate, no homogeneous embedding, no warm start, no scaling,
-  regularization, or iterative refinement;
-- dense, strictly convex QPs only — $P \succ 0$ is a precondition the constructor
-  checks with a Cholesky, not something the iteration discovers;
-- no sparse or OCP structure, cone API, autodiff, custom GPU kernel, or multi-device
-  execution;
-- non-finite iterates come back as `numerical_error` and invalid or non-convex data as
-  `invalid_problem`; neither is ever reported as a solve.
+<p align="center"><sub><em>Left: active octagon rows drive z<sub>i</sub> / s<sub>i</sub> above 10<sup>11</sup> while
+inactive rows fall below 10<sup>−11</sup> — a 6.4 × 10<sup>23</sup> diagonal split inside one
+reduced KKT matrix. Middle: on an off-origin polytope, Mehrotra's least-squares KKT cold
+start cuts outer factorizations from 9 to 6 over (0, 0, 1, 1). Right: across horizon N,
+stage-wise LQR Riccati recursion factors the trajectory KKT equations in O(N) rather
+than O(N<sup>3</sup>) flops (6216× fewer flops at N = 64).</em></sub></p>
 
-`bench.py` times this against PIQP, Clarabel and OSQP locally
-(`uv run --group bench python bench.py`) — an experiment, not a solver ranking.
+## scope and limitations
+
+- educational reference solver rather than a production package: no homogeneous
+  self-dual embedding or infeasibility certificate, no Ruiz equilibration, no dynamic
+  regularization or iterative refinement;
+- dense, strictly convex QPs ($P \succ 0$, checked by Cholesky at construction) with no
+  sparse or stage-wise OCP data structures;
+- non-finite iterates return `"numerical_error"` and malformed or non-SPD inputs return
+  `"invalid_problem"`; neither is ever reported as `"solved"`.
+
+## companion repositories
+
+This repository is one leg of a three-part convex trajectory-optimization series:
+
+| Repository | Companion Essay | Mathematical Focus |
+| :--- | :--- | :--- |
+| [`Convexification`](https://github.com/denglinc/Convexification) | [*Convexification in Trajectory Optimization*](https://denglinc.github.io/blog/convexification-in-trajectory-optimization/) | How nonconvex continuous-time maneuvers become QPs & SOCPs (`LCvx` $\to$ `SCvx` $\to$ `CT-SCvx`) |
+| **`barrierQP`** | [*Mehrotra’s Predictor–Corrector Interior-Point Method*](https://denglinc.github.io/blog/mehrotra-predictor-corrector-interior-point-method/) | Second-order Newton barrier solves ($5\text{–}15$ KKT factorizations to $10^{-8}$ accuracy) |
+| [`splitQP`](https://github.com/denglinc/splitQP) | [*ADMM and Proportional–Integral Projected Gradient*](https://denglinc.github.io/blog/admm-and-pipg/) | Single-Cholesky operator splitting and factorization-free conic `xPIPG` |
 
 ## references
 
-- [Mehrotra, *On the Implementation of a Primal-Dual Interior Point
-  Method*](https://epubs.siam.org/doi/10.1137/0802028) for the affine predictor, the
-  centering heuristic, and the second-order corrector.
-- [Boyd and Vandenberghe, *Convex
-  Optimization*](https://web.stanford.edu/~boyd/cvxbook/bv_cvxbook.pdf), chapter 11,
-  for the central path, the perturbed KKT system, and the centrality reading of the
-  ablation above.
-- [Frison and Diehl, *HPIPM*](https://arxiv.org/abs/2003.02547) for the delta
-  formulation, slack/dual elimination, residual ledger, and factor reuse.
-- [Google DeepMind's QTQP](https://github.com/google-deepmind/qtqp) for chronological
-  iteration structure and complementarity diagnostics.
-- [OSQP](https://arxiv.org/abs/1711.08013) for the final-point comparison.
-- [JAX](https://docs.jax.dev/) and [QPAX](https://github.com/qpax-solver/qpax) for the
-  factor/solve and compiled-loop patterns.
-- [qpbenchmark](https://github.com/qpsolvers/qpbenchmark) if you want a real solver
-  benchmark.
-
-## sibling
-
-[splitQP](https://github.com/denglinc/splitQP) is the same problem class from the other
-direction — proximal ADMM, where a single Cholesky serves every iteration and every
-member of a whole family of QPs.
+- S. Mehrotra, [*On the Implementation of a Primal-Dual Interior Point Method*](https://epubs.siam.org/doi/10.1137/0802028), *SIAM J. Optim.*, 1992.
+- S. Boyd and L. Vandenberghe, [*Convex Optimization*](https://web.stanford.edu/~boyd/cvxbook/bv_cvxbook.pdf), Cambridge University Press, 2004, Chs. 10–11.
+- L. Vandenberghe, [*The CVXOPT Linear and Quadratic Cone Program Solvers*](https://www.seas.ucla.edu/~vandenbe/publications/coneprog.pdf), 2010.
+- G. Frison and M. Diehl, [*HPIPM: a high-performance quadratic programming framework for model predictive control*](https://arxiv.org/abs/2003.02547), 2020.
